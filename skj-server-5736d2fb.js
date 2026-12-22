@@ -175,6 +175,18 @@ async function dbPut(key, val) {
   return true;
 }
 
+/* every row whose key starts with this, for the lists */
+async function dbList(prefix, limit) {
+  let r;
+  try {
+    r = await dbFetch('kv?select=key,val&key=like.' + encodeURIComponent(prefix).replace(/%2A/g, '*') + '*&limit=' + String(limit || 200));
+  } catch (e) {
+    throw new StoreError('store_unreachable', 'The save service cannot be reached just now.');
+  }
+  if (!r.ok) throw new StoreError('store_error', 'The save service answered with a problem.');
+  return Array.isArray(r.body) ? r.body : [];
+}
+
 async function dbDelete(key) {
   try {
     await dbFetch('kv?key=eq.' + encodeURIComponent(key), { method: 'DELETE' });
@@ -865,6 +877,198 @@ function servePage(req, res) {
   stream.pipe(res);
 }
 
+/* ---------- words for the owner ----------
+   A player writes one thing, and it waits until the owner reads it. Each message is a row of its
+   own, so nothing can overwrite another, and the list is read newest first. */
+
+const MSG_MAX = 2000;
+const msgKey = (id) => PREFIX + 'msg:' + id;
+let msgSeq = 0;
+
+async function handleMessage(res, body) {
+  const g = await requirePlayer(String(body.token == null ? '' : body.token));
+  if (!g.ok) return failGuard(res, g);
+  const text = String(body.text == null ? '' : body.text).trim().slice(0, MSG_MAX);
+  if (!text) return fail(res, 400, 'message_empty', 'There was nothing to send.');
+  msgSeq += 1;
+  const id = String(Date.now()) + '-' + String(msgSeq).padStart(4, '0');
+  const rec = { id: id, name: g.name, text: text, at: Date.now(), read: false };
+  await dbPut(msgKey(id), JSON.stringify(rec));
+  return ok(res, 200, { id: id, at: rec.at });
+}
+
+async function handleMessages(res, token) {
+  const g = await requireOwner(token);
+  if (!g.ok) return failGuard(res, g);
+  const rows = await dbList(PREFIX + 'msg:', 200);
+  const out = [];
+  for (const r of rows) {
+    let m = null;
+    try { m = JSON.parse(r.val); } catch (e) { m = null; }
+    if (m && m.id) out.push(m);
+  }
+  out.sort((a, b) => (b.at || 0) - (a.at || 0));
+  return ok(res, 200, { now: Date.now(), messages: out });
+}
+
+/* ---------- the auction ----------
+   One row per auction, and one row for the bid on it, so two players bidding at the same moment
+   cannot overwrite each other's reading of the price. Every amount is whole and positive, and the
+   seller can never bid on his own auction. Nothing is moved by the server: the winner's own game
+   asks to claim it once, and the claim can only be taken once. */
+
+const AUCTION_MAX_HOURS = 168;
+const aucKey = (id) => PREFIX + 'auc:' + id;
+const bidKey = (id) => PREFIX + 'aucbid:' + id;
+let aucSeq = 0;
+
+function wholeNumber(v) { const n = Math.floor(Number(v)); return Number.isFinite(n) ? n : null; }
+
+async function handleAuctionPut(res, body) {
+  const g = await requirePlayer(String(body.token == null ? '' : body.token));
+  if (!g.ok) return failGuard(res, g);
+  const item = String(body.item == null ? '' : body.item).trim().slice(0, 60);
+  if (!item) return fail(res, 400, 'item_missing', 'There was no thing to put up.');
+  const count = wholeNumber(body.count == null ? 1 : body.count);
+  if (count === null || count < 1 || count > 99) return fail(res, 400, 'count_bad', 'The number of them has to be from one to ninety nine.');
+  const want = body.want && typeof body.want === 'object' ? body.want : {};
+  const kind = want.kind === 'item' ? 'item' : 'coins';
+  const wantName = kind === 'item' ? String(want.name == null ? '' : want.name).trim().slice(0, 60) : '';
+  if (kind === 'item' && !wantName) return fail(res, 400, 'want_missing', 'There was no thing asked for in return.');
+  const wantCount = kind === 'item' ? (wholeNumber(want.count == null ? 1 : want.count) || 1) : 0;
+  if (wantCount < 1 || wantCount > 99) return fail(res, 400, 'want_count_bad', 'The number asked for has to be from one to ninety nine.');
+  const minBid = wholeNumber(body.minBid == null ? 1 : body.minBid);
+  if (minBid === null || minBid < 1) return fail(res, 400, 'min_bid_bad', 'The opening bid has to be a whole number, one or more.');
+  let hours = wholeNumber(body.hours == null ? 24 : body.hours);
+  if (hours === null || hours < 1) hours = 24;
+  if (hours > AUCTION_MAX_HOURS) hours = AUCTION_MAX_HOURS;
+  aucSeq += 1;
+  const id = String(Date.now()) + '-' + String(aucSeq).padStart(4, '0');
+  const rec = {
+    id: id, seller: g.name, item: item, count: count,
+    want: kind === 'coins' ? { kind: 'coins' } : { kind: 'item', name: wantName, count: wantCount },
+    minBid: minBid, top: null, topBy: null,
+    at: Date.now(), ends: Date.now() + hours * 3600000, hours: hours, claimed: false
+  };
+  await dbPut(aucKey(id), JSON.stringify(rec));
+  return ok(res, 200, { id: id, ends: rec.ends });
+}
+
+async function readAuction(id) {
+  const raw = await dbGet(aucKey(id));
+  if (!raw) return null;
+  try { return JSON.parse(raw); } catch (e) { return null; }
+}
+
+async function handleAuctions(res, token) {
+  const g = await requirePlayer(token);
+  if (!g.ok) return failGuard(res, g);
+  const rows = await dbList(PREFIX + 'auc:', 300);
+  const now = Date.now();
+  const out = [];
+  for (const r of rows) {
+    let a = null;
+    try { a = JSON.parse(r.val); } catch (e) { a = null; }
+    if (!a || !a.id) continue;
+    out.push({
+      id: a.id, seller: a.seller, item: a.item, count: a.count, want: a.want,
+      minBid: a.minBid, top: a.top, topBy: a.topBy, at: a.at, ends: a.ends,
+      ended: now >= a.ends, claimed: !!a.claimed
+    });
+  }
+  out.sort((x, y) => (y.at || 0) - (x.at || 0));
+  return ok(res, 200, { now: now, auctions: out });
+}
+
+async function handleAuctionBid(res, body) {
+  const g = await requirePlayer(String(body.token == null ? '' : body.token));
+  if (!g.ok) return failGuard(res, g);
+  const id = String(body.id == null ? '' : body.id);
+  const a = await readAuction(id);
+  if (!a) return fail(res, 404, 'auction_missing', 'There is no auction with that number.');
+  if (Date.now() >= a.ends) return fail(res, 409, 'auction_ended', 'That auction has ended.');
+  if (a.seller === g.name) return fail(res, 409, 'own_auction', 'That is your own auction.');
+  const amount = wholeNumber(body.amount);
+  const floor = a.top === null || a.top === undefined ? a.minBid : a.top + 1;
+  if (amount === null || amount < floor) {
+    return fail(res, 409, 'bid_too_low', 'The bid has to be at least ' + String(floor) + '.');
+  }
+  a.top = amount;
+  a.topBy = g.name;
+  await dbPut(aucKey(id), JSON.stringify(a));
+  await dbPut(bidKey(id), JSON.stringify({ id: id, amount: amount, by: g.name, at: Date.now() }));
+  return ok(res, 200, { id: id, top: a.top, topBy: a.topBy, ends: a.ends });
+}
+
+async function handleAuctionClaim(res, body) {
+  const g = await requirePlayer(String(body.token == null ? '' : body.token));
+  if (!g.ok) return failGuard(res, g);
+  const id = String(body.id == null ? '' : body.id);
+  const a = await readAuction(id);
+  if (!a) return fail(res, 404, 'auction_missing', 'There is no auction with that number.');
+  if (a.claimed) return fail(res, 409, 'auction_claimed', 'That auction has already been settled.');
+  if (Date.now() < a.ends) return fail(res, 409, 'auction_running', 'That auction has not ended yet.');
+  if (!a.topBy) return fail(res, 409, 'auction_no_bids', 'Nobody bid on that auction, so there is nothing to settle.');
+  if (a.topBy !== g.name) return fail(res, 409, 'not_winner', 'You are not the one who won that auction.');
+  a.claimed = true;
+  a.claimedAt = Date.now();
+  await dbPut(aucKey(id), JSON.stringify(a));
+  return ok(res, 200, { id: id, item: a.item, count: a.count, want: a.want, paid: a.top, seller: a.seller });
+}
+
+/* ---------- the shared house building ----------
+   Thirty doors, and a door belongs to one player. The owner of a door is kept in one row, so
+   everybody who reads the building sees the same thing, and two players cannot take the same
+   door. A player has one door: taking another gives up the one he had. */
+
+const SLOTS = 30;
+const slotKey = (n) => PREFIX + 'slot:' + String(n);
+const ownKey = (n) => PREFIX + 'slotof:' + n;
+
+function slotNumber(v) { const n = Math.floor(Number(v)); return Number.isFinite(n) && n >= 1 && n <= SLOTS ? n : null; }
+
+async function handleSlots(res, token) {
+  const g = await requirePlayer(token);
+  if (!g.ok) return failGuard(res, g);
+  const out = [];
+  for (let n = 1; n <= SLOTS; n++) {
+    const owner = await dbGet(slotKey(n));
+    out.push({ slot: n, owner: owner || null });
+  }
+  return ok(res, 200, { slots: out, count: SLOTS });
+}
+
+async function handleSlotClaim(res, body) {
+  const g = await requirePlayer(String(body.token == null ? '' : body.token));
+  if (!g.ok) return failGuard(res, g);
+  const n = slotNumber(body.slot);
+  if (n === null) return fail(res, 400, 'slot_bad', 'That is not one of the thirty doors.');
+  const owner = await dbGet(slotKey(n));
+  if (owner && owner !== g.name) {
+    return fail(res, 409, 'slot_taken', 'That door belongs to ' + owner + '.');
+  }
+  const had = await dbGet(ownKey(g.name));
+  if (had && Number(had) !== n) {
+    const was = await dbGet(slotKey(Number(had)));
+    if (was === g.name) await dbDelete(slotKey(Number(had)));
+  }
+  await dbPut(slotKey(n), g.name);
+  await dbPut(ownKey(g.name), String(n));
+  return ok(res, 200, { slot: n, owner: g.name });
+}
+
+async function handleSlotRelease(res, body) {
+  const g = await requirePlayer(String(body.token == null ? '' : body.token));
+  if (!g.ok) return failGuard(res, g);
+  const had = await dbGet(ownKey(g.name));
+  if (!had) return ok(res, 200, { released: false, slot: null });
+  const n = Number(had);
+  const was = await dbGet(slotKey(n));
+  if (was === g.name) await dbDelete(slotKey(n));
+  await dbDelete(ownKey(g.name));
+  return ok(res, 200, { released: true, slot: n });
+}
+
 /* ---------- the web server ---------- */
 
 function readBody(req) {
@@ -884,6 +1088,8 @@ function readBody(req) {
 const POST_ROUTES = [
   'POST /signup', 'POST /signin', 'POST /signout', 'POST /save',
   'POST /move', 'POST /say',
+  'POST /message', 'POST /auction/put', 'POST /auction/bid', 'POST /auction/claim',
+  'POST /slot/claim', 'POST /slot/release',
   'POST /admin/coins', 'POST /admin/freeze', 'POST /admin/invisible', 'POST /admin/mute',
   'POST /admin/kick', 'POST /admin/ban', 'POST /admin/pin', 'POST /admin/name',
   'POST /admin/save/read', 'POST /admin/save/write', 'POST /admin/broadcast',
@@ -924,6 +1130,9 @@ const server = http.createServer(async (req, res) => {
     if (route === 'GET /players') return await handlePlayers(res, tokenParam);
     if (route === 'GET /me') return await handleMe(res, tokenParam);
     if (route === 'GET /heard') return await handleHeard(res, tokenParam, url.searchParams.get('since'));
+    if (route === 'GET /messages') return await handleMessages(res, tokenParam);
+    if (route === 'GET /auctions') return await handleAuctions(res, tokenParam);
+    if (route === 'GET /slots') return await handleSlots(res, tokenParam);
     if (route === 'GET /admin/players') return await handleAdminPlayers(res, tokenParam);
 
     if (POST_ROUTES.indexOf(route) < 0) {
@@ -951,6 +1160,16 @@ const server = http.createServer(async (req, res) => {
     /* where players are, and what they say */
     if (route === 'POST /move') return await handleMove(res, body);
     if (route === 'POST /say') return await handleSay(res, body);
+
+    /* words for the owner, and the auction */
+    if (route === 'POST /message') return await handleMessage(res, body);
+    if (route === 'POST /auction/put') return await handleAuctionPut(res, body);
+    if (route === 'POST /auction/bid') return await handleAuctionBid(res, body);
+    if (route === 'POST /auction/claim') return await handleAuctionClaim(res, body);
+
+    /* the shared house building: thirty doors, one owner each */
+    if (route === 'POST /slot/claim') return await handleSlotClaim(res, body);
+    if (route === 'POST /slot/release') return await handleSlotRelease(res, body);
 
     /* the owner tools */
     if (route === 'POST /admin/coins') return await handleAdminCoins(res, body);
