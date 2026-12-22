@@ -533,6 +533,157 @@ async function handleHeard(res, token, sinceRaw) {
   return ok(res, 200, { now: saySeq, lines: lines });
 }
 
+/* ---------- teams ----------
+   A team is one row: its name, its password (kept only as a hash), who owns it, up to four
+   members, whether its building is bought, and who is inside the building now. The password is
+   what a player is given by the person who made the team, so joining is by password and the team
+   list never shows it. A player is in one team at a time. */
+
+const TEAM_SIZE = 4;
+const TEAM_PREFIX = PREFIX + 'team:';
+const memberKey = (n) => PREFIX + 'teamof:' + n;
+
+async function readTeam(id) {
+  const raw = await dbGet(TEAM_PREFIX + id);
+  if (!raw) return null;
+  try { return JSON.parse(raw); } catch (e) { return null; }
+}
+async function writeTeam(t) { await dbPut(TEAM_PREFIX + t.id, JSON.stringify(t)); }
+
+async function teamRows() {
+  const rows = await dbList(TEAM_PREFIX, 500);
+  const out = [];
+  for (const r of rows) {
+    let t = null;
+    try { t = JSON.parse(r.val); } catch (e) { t = null; }
+    if (t && t.id) out.push(t);
+  }
+  return out;
+}
+
+async function myTeamName(name) {
+  const id = await dbGet(memberKey(name));
+  return id || null;
+}
+
+function teamPassword(teamId, password) { return sha('team:' + String(teamId) + ':' + String(password)); }
+
+async function handleTeams(res, token) {
+  const g = await requirePlayer(token);
+  if (!g.ok) return failGuard(res, g);
+  const rows = await teamRows();
+  const out = rows.map((t) => ({ id: t.id, name: t.name, members: (t.members || []).length, owner: t.owner, building: !!t.building, size: TEAM_SIZE }));
+  out.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  return ok(res, 200, { teams: out, size: TEAM_SIZE });
+}
+
+async function handleMyTeam(res, token) {
+  const g = await requirePlayer(token);
+  if (!g.ok) return failGuard(res, g);
+  const id = await myTeamName(g.name);
+  if (!id) return ok(res, 200, { team: null });
+  const t = await readTeam(id);
+  if (!t) return ok(res, 200, { team: null });
+  return ok(res, 200, {
+    team: { id: t.id, name: t.name, owner: t.owner, members: t.members || [], building: !!t.building,
+      inside: t.inside || [], size: TEAM_SIZE, mine: t.owner === g.name }
+  });
+}
+
+async function handleTeamCreate(res, body) {
+  const g = await requirePlayer(String(body.token == null ? '' : body.token));
+  if (!g.ok) return failGuard(res, g);
+  const name = String(body.name == null ? '' : body.name).trim().slice(0, 40);
+  const password = String(body.password == null ? '' : body.password);
+  if (!name) return fail(res, 400, 'team_name_missing', 'The team needs a name.');
+  if (password.length < 4) return fail(res, 400, 'team_password_short', 'The team password needs at least four characters.');
+  const had = await myTeamName(g.name);
+  if (had) return fail(res, 409, 'already_in_team', 'You are already in a team.');
+  const rows = await teamRows();
+  const taken = rows.some((t) => String(t.name).toLowerCase() === name.toLowerCase());
+  if (taken) return fail(res, 409, 'team_name_taken', 'There is already a team called ' + name + '.');
+  const id = 't' + String(Date.now()) + String(Math.floor(Math.random() * 900) + 100);
+  const team = { id: id, name: name, owner: g.name, members: [g.name], building: false, inside: [], at: Date.now(), pw: '' };
+  team.pw = teamPassword(id, password);
+  await writeTeam(team);
+  await dbPut(memberKey(g.name), id);
+  return ok(res, 200, { id: id, name: name, owner: g.name, members: team.members, building: false });
+}
+
+async function handleTeamJoin(res, body) {
+  const g = await requirePlayer(String(body.token == null ? '' : body.token));
+  if (!g.ok) return failGuard(res, g);
+  const password = String(body.password == null ? '' : body.password);
+  if (!password) return fail(res, 400, 'team_password_missing', 'Type the team password.');
+  const had = await myTeamName(g.name);
+  if (had) return fail(res, 409, 'already_in_team', 'You are already in a team.');
+  const rows = await teamRows();
+  let found = null;
+  for (const t of rows) {
+    if (t.pw && t.pw === teamPassword(t.id, password)) { found = t; break; }
+  }
+  if (!found) return fail(res, 404, 'team_password_wrong', 'That password does not belong to any team.');
+  if ((found.members || []).length >= TEAM_SIZE) return fail(res, 409, 'team_full', found.name + ' is full, four people.');
+  found.members = (found.members || []).concat([g.name]);
+  await writeTeam(found);
+  await dbPut(memberKey(g.name), found.id);
+  return ok(res, 200, { id: found.id, name: found.name, owner: found.owner, members: found.members, building: !!found.building });
+}
+
+async function handleTeamLeave(res, body) {
+  const g = await requirePlayer(String(body.token == null ? '' : body.token));
+  if (!g.ok) return failGuard(res, g);
+  const id = await myTeamName(g.name);
+  if (!id) return fail(res, 409, 'not_in_team', 'You are not in a team.');
+  const t = await readTeam(id);
+  if (!t) { await dbDelete(memberKey(g.name)); return ok(res, 200, { left: true }); }
+  t.members = (t.members || []).filter((n) => n !== g.name);
+  t.inside = (t.inside || []).filter((n) => n !== g.name);
+  if (t.owner === g.name) {
+    if (t.members.length) t.owner = t.members[0];
+    else {
+      await dbDelete(TEAM_PREFIX + t.id);
+      await dbDelete(memberKey(g.name));
+      return ok(res, 200, { left: true, dissolved: true });
+    }
+  }
+  await writeTeam(t);
+  await dbDelete(memberKey(g.name));
+  return ok(res, 200, { left: true, owner: t.owner });
+}
+
+async function handleTeamBuilding(res, body) {
+  const g = await requirePlayer(String(body.token == null ? '' : body.token));
+  if (!g.ok) return failGuard(res, g);
+  const id = await myTeamName(g.name);
+  if (!id) return fail(res, 409, 'not_in_team', 'You are not in a team.');
+  const t = await readTeam(id);
+  if (!t) return fail(res, 404, 'team_missing', 'That team is not here any more.');
+  if (t.owner !== g.name) return fail(res, 403, 'not_team_owner', 'Only the one who made the team can buy its building.');
+  if (t.building) return ok(res, 200, { building: true, already: true });
+  if (body.bought === false) return ok(res, 200, { building: false });
+  t.building = true;
+  t.boughtAt = Date.now();
+  await writeTeam(t);
+  return ok(res, 200, { building: true });
+}
+
+async function handleTeamInside(res, body) {
+  const g = await requirePlayer(String(body.token == null ? '' : body.token));
+  if (!g.ok) return failGuard(res, g);
+  const id = await myTeamName(g.name);
+  if (!id) return fail(res, 409, 'not_in_team', 'You are not in a team.');
+  const t = await readTeam(id);
+  if (!t) return fail(res, 404, 'team_missing', 'That team is not here any more.');
+  if (!t.building) return fail(res, 409, 'no_building', 'The team has no building yet.');
+  const want = body.in !== false;
+  const inside = (t.inside || []).filter((n) => n !== g.name);
+  if (want) inside.push(g.name);
+  t.inside = inside;
+  await writeTeam(t);
+  return ok(res, 200, { inside: t.inside, building: true });
+}
+
 /* ---------- the owner tools ---------- */
 
 function badTarget(raw) {
@@ -1090,6 +1241,8 @@ const POST_ROUTES = [
   'POST /move', 'POST /say',
   'POST /message', 'POST /auction/put', 'POST /auction/bid', 'POST /auction/claim',
   'POST /slot/claim', 'POST /slot/release',
+  'POST /team/create', 'POST /team/join', 'POST /team/leave',
+  'POST /team/building', 'POST /team/inside',
   'POST /admin/coins', 'POST /admin/freeze', 'POST /admin/invisible', 'POST /admin/mute',
   'POST /admin/kick', 'POST /admin/ban', 'POST /admin/pin', 'POST /admin/name',
   'POST /admin/save/read', 'POST /admin/save/write', 'POST /admin/broadcast',
@@ -1133,6 +1286,8 @@ const server = http.createServer(async (req, res) => {
     if (route === 'GET /messages') return await handleMessages(res, tokenParam);
     if (route === 'GET /auctions') return await handleAuctions(res, tokenParam);
     if (route === 'GET /slots') return await handleSlots(res, tokenParam);
+    if (route === 'GET /teams') return await handleTeams(res, tokenParam);
+    if (route === 'GET /team') return await handleMyTeam(res, tokenParam);
     if (route === 'GET /admin/players') return await handleAdminPlayers(res, tokenParam);
 
     if (POST_ROUTES.indexOf(route) < 0) {
@@ -1170,6 +1325,13 @@ const server = http.createServer(async (req, res) => {
     /* the shared house building: thirty doors, one owner each */
     if (route === 'POST /slot/claim') return await handleSlotClaim(res, body);
     if (route === 'POST /slot/release') return await handleSlotRelease(res, body);
+
+    /* teams */
+    if (route === 'POST /team/create') return await handleTeamCreate(res, body);
+    if (route === 'POST /team/join') return await handleTeamJoin(res, body);
+    if (route === 'POST /team/leave') return await handleTeamLeave(res, body);
+    if (route === 'POST /team/building') return await handleTeamBuilding(res, body);
+    if (route === 'POST /team/inside') return await handleTeamInside(res, body);
 
     /* the owner tools */
     if (route === 'POST /admin/coins') return await handleAdminCoins(res, body);
